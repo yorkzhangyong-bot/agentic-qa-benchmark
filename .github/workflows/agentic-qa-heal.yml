@@ -9,6 +9,14 @@ on:
       - "api/**"
       - "web/**"
   workflow_dispatch:
+    inputs:
+      healer:
+        description: "Healer for selector drift: platform (the platform's own) or playwright (Playwright's healer agent)"
+        type: choice
+        options:
+          - platform
+          - playwright
+        default: platform
 
 jobs:
   qa:
@@ -34,6 +42,9 @@ jobs:
       # The API answers last: the web app is static files, served as soon as the build is there.
       app_ready_url: http://localhost:3000/api/tags
       app_ready_timeout: 300
+      # The healer for selector drift. A push run has no inputs and gets the platform's own healer; a manual run may
+      # pick Playwright's healer agent instead.
+      healer: ${{ inputs.healer || 'platform' }}
     secrets:
       DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
       APP_ENV: ${{ secrets.APP_ENV }}
