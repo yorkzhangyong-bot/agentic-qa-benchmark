@@ -1,0 +1,312 @@
+name: Playwright healer alone
+
+# An experiment, run by hand: what Playwright's own healer agent does with a branch's failing tests when nothing else
+# is involved. On the given branch it runs the end-to-end suite. If tests fail, it generates Playwright's agents with
+# the project's Playwright (`npx playwright init-agents --loop=opencode`) and gives every failing test to the healer
+# (playwright-test-healer) on OpenCode, with the healer's own prompt and nothing else: no extra instructions, no
+# classification of the failures, no checks on its changes. It commits whatever the healer changed under tests/ and
+# runs the suite again. Only security limits are added; see "Stage Playwright's healer". The workflow pushes nothing
+# and opens no issue or pull request: both test runs, the healer's transcript and its changes as a patch are in the
+# run's artifact.
+
+run-name: Playwright healer alone on ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to test and heal
+        required: true
+        type: string
+      time_limit:
+        description: Minutes the healer may run
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  heal:
+    name: Test, heal, test again
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENCODE_VERSION: "1.19.5"
+      OPENCODE_MODEL: deepseek/deepseek-flash
+    steps:
+      # No token stays on disk: the healer can read the checkout.
+      - name: Checkout the branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      # The app as the agentic QA workflows start it: a freshly seeded database for every start, a dummy JWT secret
+      # and no other configuration. The build runs once.
+      - name: Prepare
+        run: |
+          out="$RUNNER_TEMP/healer-alone"
+          mkdir -p "$out/run1" "$out/run2" "$out/healer"
+          echo "OUT_DIR=$out" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$out/tested-sha"
+          cat > "$RUNNER_TEMP/app.sh" <<'SH'
+          #!/usr/bin/env bash
+          # app.sh start | stop
+          set -euo pipefail
+          pid_file="$RUNNER_TEMP/app.pid"
+          case "$1" in
+            start)
+              npm run db:generate -w api > /dev/null
+              npm run db:reset > /dev/null
+              export JWT_SECRET="${JWT_SECRET:-agent-dummy}"
+              node scripts/ensure-env.mjs > /dev/null
+              setsid nohup npm start > "$RUNNER_TEMP/app.log" 2>&1 < /dev/null &
+              echo $! > "$pid_file"
+              for url in http://localhost:3000/api/tags http://localhost:4200/; do
+                curl --fail --silent --show-error --retry 90 --retry-delay 2 --retry-connrefused --max-time 5 -o /dev/null "$url"
+              done
+              ;;
+            stop)
+              [ -f "$pid_file" ] || exit 0
+              pid="$(cat "$pid_file")"
+              kill -TERM -- "-$pid" 2> /dev/null || true
+              for _ in $(seq 1 60); do
+                curl --silent --max-time 2 -o /dev/null http://localhost:3000/api/tags || break
+                sleep 0.5
+              done
+              kill -KILL -- "-$pid" 2> /dev/null || true
+              rm -f "$pid_file"
+              ;;
+          esac
+          SH
+          export JWT_SECRET=agent-dummy
+          node scripts/ensure-env.mjs
+          npm run build
+
+      - name: Run the tests
+        run: |
+          bash "$RUNNER_TEMP/app.sh" start
+          set +e
+          PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT_DIR/run1/report.json" PLAYWRIGHT_JUNIT_OUTPUT_NAME="$OUT_DIR/run1/junit.xml" \
+            npx playwright test --reporter=list,json,junit
+          echo $? > "$OUT_DIR/run1/exit-code"
+          set -e
+          bash "$RUNNER_TEMP/app.sh" stop
+
+      # Failing: failed on every attempt (Playwright's status "unexpected"); a test that passed on its retry is flaky.
+      - name: List the failing tests
+        id: failing
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+          import { join, relative } from 'node:path';
+          const out = process.env.OUT_DIR;
+          const report = JSON.parse(readFileSync(join(out, 'run1', 'report.json'), 'utf8'));
+          const failing = [];
+          const walk = (suite, titles) => {
+            for (const spec of suite.specs ?? []) {
+              if ((spec.tests ?? []).some(t => t.status === 'unexpected')) {
+                const file = relative(process.cwd(), join(report.config.rootDir, spec.file)).replace(/\\/g, '/');
+                failing.push(`${file}:${spec.line} › ${[...titles, spec.title].join(' › ')}`);
+              }
+            }
+            for (const child of suite.suites ?? []) walk(child, [...titles, child.title]);
+          };
+          for (const suite of report.suites ?? []) walk(suite, []);
+          writeFileSync(join(out, 'run1', 'failing.txt'), failing.map(line => line + '\n').join(''));
+          appendFileSync(process.env.GITHUB_OUTPUT, `count=${failing.length}\n`);
+          console.log(`${failing.length} failing test(s)`);
+          for (const line of failing) console.log(`  ${line}`);
+          JS
+
+      - name: Generate Playwright's agents
+        if: steps.failing.outputs.count != '0'
+        run: npx playwright init-agents --loop=opencode < /dev/null | tee "$OUT_DIR/healer/init-agents.log"
+
+      # Playwright's healer as init-agents wrote it, prompt untouched. What changes, also listed in provenance.json:
+      # - mode all instead of subagent: `opencode run --agent` only runs an agent that may be primary;
+      # - its tools map becomes permission rules: a map of true values only switches tools on, and OpenCode would
+      #   turn its edit: true into "edit anywhere", which would undo the edit limit below. Its test-server tools stay
+      #   exactly the ones it lists;
+      # - security limits for every agent: no shell (its tool list has none, and a shell could read the API key), no
+      #   subagents (a subagent has a shell), no web fetch or search, no reading /proc or .env files, nothing outside
+      #   the checkout but OpenCode's own folders for long tool output, edits only under tests/;
+      # - its test server, and so every test it runs, starts without the model's API key in its environment.
+      - name: Stage Playwright's healer
+        if: steps.failing.outputs.count != '0'
+        run: |
+          node --input-type=module <<'JS'
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { homedir, tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          const AGENT = 'playwright-test-healer';
+          const SERVER = 'playwright-test';
+          const KEY_VARS = ['DEEPSEEK_API_KEY'];
+          const out = process.env.OUT_DIR;
+          const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+          const promptFile = `.opencode/prompts/${AGENT}.md`;
+          const generated = { 'opencode.json': sha256('opencode.json'), [promptFile]: sha256(promptFile) };
+          const cfg = JSON.parse(readFileSync('opencode.json', 'utf8'));
+          const entry = cfg.agent?.[AGENT];
+          if (!entry || typeof entry !== 'object') throw new Error(`init-agents wrote no agent ${AGENT} in opencode.json`);
+          if (entry.prompt !== `{file:${promptFile}}`) throw new Error(`${AGENT}'s prompt is ${JSON.stringify(entry.prompt)}`);
+          const server = cfg.mcp?.[SERVER];
+          if (!server || !Array.isArray(server.command)) throw new Error(`init-agents wrote no ${SERVER} server in opencode.json`);
+          const listed = Object.entries(entry.tools ?? {}).filter(([, on]) => on === true).map(([tool]) => tool);
+          const builtin = listed.filter(tool => !tool.includes('*'));
+          const mcpTools = listed.filter(tool => tool.includes('*')).map(tool => {
+            const [prefix, name] = tool.split('*');
+            if (prefix !== SERVER || !/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(`unexpected tool in ${AGENT}'s tools map: ${tool}`);
+            return `${SERVER}_${name}`;
+          });
+          const original = { mode: entry.mode ?? null, tools: entry.tools ?? null, command: [...server.command] };
+          entry.mode = 'all';
+          delete entry.tools;
+          entry.permission = { [`${SERVER}_*`]: 'deny', ...Object.fromEntries(mcpTools.map(tool => [tool, 'allow'])) };
+          // Appended after OpenCode's defaults (everything allowed, outside paths and .env files asked for); the last
+          // matching rule wins. An "ask" stops a run without a user, so .env files are denied instead.
+          const noProc = { '*/proc/*': 'deny' };
+          cfg.permission = {
+            edit: { '*': 'deny', 'tests/**': 'allow' },
+            read: { '*.env': 'deny', '*.env.*': 'deny', ...noProc },
+            glob: noProc,
+            grep: noProc,
+            list: noProc,
+            bash: 'deny',
+            task: 'deny',
+            webfetch: 'deny',
+            websearch: 'deny',
+            external_directory: {
+              '*': 'deny',
+              [`${homedir()}/.local/share/opencode/tool-output/*`]: 'allow',
+              [`${tmpdir()}/opencode/*`]: 'allow',
+            },
+          };
+          server.command = ['env', ...KEY_VARS.flatMap(name => ['-u', name]), ...server.command];
+          writeFileSync('opencode.json', JSON.stringify(cfg, null, 2) + '\n');
+          const changes = [
+            `${AGENT}: mode all instead of ${original.mode}: opencode run --agent only runs an agent that may be primary`,
+            `${AGENT}: its tools map (${listed.length} tools switched on) as permission rules: every ${SERVER} tool denied but the ${mcpTools.length} it lists; its built-in tools (${builtin.join(', ')}) follow the shared rules`,
+            'shared rules, security only: no shell, no subagents, no web fetch or search, no reading /proc or .env files, nothing outside the checkout but OpenCode\'s own tool-output and temp folders, edits only under tests/',
+            `${SERVER} server started with ${KEY_VARS.map(name => `env -u ${name}`).join(' ')}: it and the tests it runs never see the model's API key`,
+          ];
+          writeFileSync(join(out, 'healer', 'opencode.json'), JSON.stringify(cfg, null, 2) + '\n');
+          writeFileSync(join(out, 'healer', 'provenance.json'), JSON.stringify({
+            agent: AGENT,
+            prompt_file: promptFile,
+            prompt_sha256: generated[promptFile],
+            generated_sha256: generated,
+            staged_opencode_json_sha256: sha256('opencode.json'),
+            tools_listed: listed,
+            mcp_tools_allowed: mcpTools,
+            original,
+            changes,
+          }, null, 2) + '\n');
+          for (const change of changes) console.log(`staged: ${change}`);
+          JS
+          cp ".opencode/prompts/playwright-test-healer.md" "$OUT_DIR/healer/prompt.md"
+          npx playwright --version > "$OUT_DIR/healer/playwright-version.txt"
+
+      - name: Install OpenCode
+        if: steps.failing.outputs.count != '0'
+        run: |
+          npm install -g "opencode-ai@${OPENCODE_VERSION}"
+          opencode --version | tee "$OUT_DIR/healer/opencode-version.txt"
+          # The healer as OpenCode resolves it, with its permission rules: evidence only.
+          timeout 120 opencode debug agent playwright-test-healer --pure > "$OUT_DIR/healer/agent.json" 2> /dev/null \
+            || echo "::warning::opencode debug agent gave no answer; agent.json may be incomplete."
+
+      - name: Start the app for the healer
+        if: steps.failing.outputs.count != '0'
+        run: bash "$RUNNER_TEMP/app.sh" start
+
+      # The task names the failing tests and nothing else; the instructions are Playwright's.
+      - name: Heal (Playwright's healer agent)
+        if: steps.failing.outputs.count != '0'
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TIME_LIMIT: ${{ inputs.time_limit }}
+        run: |
+          { echo "These Playwright tests fail. Fix them."; echo; cat "$OUT_DIR/run1/failing.txt"; } > "$OUT_DIR/healer/task.txt"
+          limit=$(( TIME_LIMIT * 60 ))
+          start=$(date +%s)
+          set +e
+          timeout --kill-after=30s "${limit}s" opencode run --agent playwright-test-healer --model "$OPENCODE_MODEL" \
+            --format json "$(cat "$OUT_DIR/healer/task.txt")" < /dev/null \
+            > "$OUT_DIR/healer/events.jsonl" 2> "$OUT_DIR/healer/opencode-stderr.log"
+          code=$?
+          set -e
+          end=$(date +%s)
+          jq -n --argjson code "$code" --argjson seconds "$((end - start))" --argjson limit "$limit" \
+            '{exit_code: $code, seconds: $seconds, limit_seconds: $limit, timed_out: ($code == 124 or $code == 137)}' \
+            | tee "$OUT_DIR/healer/timing.json"
+
+      # A healer stopped at the time limit can leave its test server and a browser behind; they must not run during
+      # the second test run.
+      - name: Stop the app the healer used
+        if: always() && steps.failing.outputs.count != '0'
+        run: |
+          pkill -f run-test-mcp-server || true
+          pkill -f 'ms-playwright/chromium' || true
+          bash "$RUNNER_TEMP/app.sh" stop
+
+      - name: Commit the healer's changes
+        id: commit
+        if: steps.failing.outputs.count != '0'
+        run: |
+          git status --porcelain=v1 --untracked-files=all > "$OUT_DIR/healer/git-status.txt"
+          git add -A -- tests
+          if git diff --cached --quiet; then
+            echo "The healer changed nothing under tests/."
+          else
+            git -c user.name="Playwright healer" -c user.email="healer@localhost" commit -q -m "Changes by Playwright's healer agent"
+            git format-patch -1 --binary --stdout > "$OUT_DIR/healer/changes.patch"
+            git show --stat --format= HEAD
+          fi
+          git rev-parse HEAD > "$OUT_DIR/healed-sha"
+
+      - name: Run the tests again
+        if: steps.failing.outputs.count != '0'
+        run: |
+          bash "$RUNNER_TEMP/app.sh" start
+          set +e
+          PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT_DIR/run2/report.json" PLAYWRIGHT_JUNIT_OUTPUT_NAME="$OUT_DIR/run2/junit.xml" \
+            npx playwright test --reporter=list,json,junit
+          echo $? > "$OUT_DIR/run2/exit-code"
+          set -e
+          bash "$RUNNER_TEMP/app.sh" stop
+
+      # The healer never sees the key, so it can't be in its changes or transcript; this checks it before upload.
+      - name: Check the results for the API key
+        id: scan
+        if: always()
+        env:
+          KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -n "$KEY" ] && grep -rqF -- "$KEY" "$OUT_DIR"; then
+            echo "::error::The model's API key appears in the results; nothing is uploaded."
+            exit 1
+          fi
+
+      - name: Upload the results
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-healer-alone
+          path: ${{ runner.temp }}/healer-alone/
+          if-no-files-found: error
+          retention-days: 14
