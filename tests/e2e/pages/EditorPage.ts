@@ -21,7 +21,8 @@ export class EditorPage {
     this.tagInput = page.getByPlaceholder('Enter tags');
     this.publishButton = page.getByRole('button', { name: 'Publish Article', exact: true });
     this.tagChips = page.locator('.tag-list .tag-pill');
-    this.errors = page.locator('.error-messages');
+    // CSS: the error list has no accessible name and its role "list" is shared with the navbar.
+    this.errors = page.locator('.form-errors');
   }
 
   async goto(path = '/editor'): Promise<void> {

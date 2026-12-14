@@ -28,7 +28,8 @@ export class ArticlePage {
     this.comments = page.locator('app-article-comment');
     this.commentBox = page.getByPlaceholder('Write a comment...');
     this.postCommentButton = page.getByRole('button', { name: 'Post Comment', exact: true });
-    this.errors = page.locator('.error-messages');
+    // CSS: the error list has no accessible name and its role "list" is shared with the navbar.
+    this.errors = page.locator('.form-errors');
   }
 
   async goto(slug: string): Promise<void> {

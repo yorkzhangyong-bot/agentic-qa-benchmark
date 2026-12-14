@@ -28,7 +28,8 @@ export class HomePage {
     this.pageButtons = page.locator('.pagination .page-link');
     this.activePage = page.locator('.pagination .page-item.active .page-link');
     this.emptyMessage = page.locator('.empty-feed-message');
-    this.errors = page.locator('.error-messages');
+    // CSS: the error list has no accessible name and its role "list" is shared with the navbar.
+    this.errors = page.locator('.form-errors');
     // Only real navigation tabs have an href; the tag tab is a plain <a> and would also match.
     this.activeTab = this.feedToggle.locator('a.nav-link.active[href]');
   }
