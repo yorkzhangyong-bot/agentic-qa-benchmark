@@ -42,6 +42,10 @@ jobs:
       # The API answers last: the web app is static files, served as soon as the build is there.
       app_ready_url: http://localhost:3000/api/tags
       app_ready_timeout: 300
+      # The app writes its SQLite database and SQLite's side files while the agents use it. The workspace check
+      # before the steps with APP_ENV skips these untracked files and deletes them; the reset before the next start
+      # creates the database again.
+      scratch_paths: api/dev.db, api/dev.db-journal, api/dev.db-wal, api/dev.db-shm
       # Manual runs default to the Conduit spec. Issue runs leave it empty, so the labelled issue is the spec.
       spec_path: ${{ inputs.spec_path }}
       issue_number: ${{ github.event.issue.number }}
